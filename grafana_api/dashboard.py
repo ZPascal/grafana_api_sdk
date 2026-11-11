@@ -1,9 +1,11 @@
+import copy
 import json
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from .model import APIModel, APIEndpoints, RequestsMethods, PublicDashboard
 from .folder import Folder
+from .datasource import Datasource
 from .api import Api
 
 
@@ -141,6 +143,128 @@ class Dashboard:
         else:
             logging.error("There is no dashboard uid defined.")
             raise ValueError
+
+    def get_panel_data(
+        self,
+        dashboard_uid: str,
+        panel_id: int,
+        time: Optional[str] = None,
+        to: Optional[str] = None,
+    ) -> dict:
+        """The method includes a functionality to get the data of a dashboard panel, like the Grafana panel inspector (Inspect > Data).
+
+        Grafana has no dedicated endpoint for the panel data. The method gets the dashboard, extracts the queries (targets) of the specified panel and executes them against the datasource query endpoint.
+        Hidden targets are skipped and the datasource of the panel is used for every target without an own datasource. Dashboard template variables (e.g. $instance) are not resolved.
+
+        Args:
+            dashboard_uid (str): Specify the uid of the dashboard
+            panel_id (int): Specify the id of the panel. Panels inside collapsed rows are supported
+            time (str): Specify the start of the time range as epoch timestamp in milliseconds or relative using Grafana time units e.g. now-1h (default the time range of the dashboard or now-6h)
+            to (str): Specify the end of the time range as epoch timestamp in milliseconds or relative using Grafana time units e.g. now (default the time range of the dashboard or now)
+
+        Required Permissions:
+            Action: dashboards:read, datasources:query
+            Scope: [dashboards:*, dashboards:uid:*, folders:*, folders:uid:*, datasources:*, datasources:uid:*]
+
+        Raises:
+            ValueError: Missed specifying a necessary value, the panel was not found or the datasource of a query can not be resolved
+            Exception: Unspecified error by executing the API call
+
+        Returns:
+            api_call (dict): Returns the results of the panel queries grouped by the refId
+
+        """
+        if len(dashboard_uid) != 0:
+            dashboard_json: dict = self.get_dashboard_by_uid(dashboard_uid).get(
+                "dashboard"
+            )
+            panel: Optional[dict] = self._find_panel(
+                dashboard_json.get("panels", []), panel_id
+            )
+
+            if panel is None:
+                logging.error(
+                    f"There is no panel with the id {panel_id} inside the dashboard {dashboard_uid}."
+                )
+                raise ValueError
+
+            queries: list = []
+            for target in panel.get("targets", []):
+                if target.get("hide"):
+                    continue
+
+                query: dict = copy.deepcopy(target)
+                query["datasource"] = self._resolve_panel_query_datasource(
+                    target.get("datasource") or panel.get("datasource")
+                )
+                queries.append(query)
+
+            if queries == []:
+                logging.error(f"There are no visible queries inside the panel {panel_id}.")
+                raise ValueError
+
+            time_range: dict = dashboard_json.get("time") or {}
+            return Datasource(self.grafana_api_model).query_datasources(
+                time or time_range.get("from", "now-6h"),
+                to or time_range.get("to", "now"),
+                queries,
+            )
+        else:
+            logging.error("There is no dashboard uid defined.")
+            raise ValueError
+
+    @staticmethod
+    def _find_panel(panels: list, panel_id: int) -> Optional[dict]:
+        """The method includes a functionality to find a panel by the id, including panels inside collapsed rows.
+
+        Args:
+            panels (list): Specify the panels of the dashboard
+            panel_id (int): Specify the id of the panel
+
+        Returns:
+            panel (Optional[dict]): Returns the panel or None if the panel was not found
+
+        """
+        for panel in panels:
+            if panel.get("id") == panel_id:
+                return panel
+
+            nested_panel: Optional[dict] = Dashboard._find_panel(
+                panel.get("panels", []), panel_id
+            )
+            if nested_panel is not None:
+                return nested_panel
+
+        return None
+
+    @staticmethod
+    def _resolve_panel_query_datasource(datasource: Any) -> dict:
+        """The method includes a functionality to validate the datasource reference of a panel query.
+
+        Args:
+            datasource (Any): Specify the datasource reference of the target or the panel
+
+        Raises:
+            ValueError: The datasource is missing, a legacy datasource name, a template variable or a Grafana pseudo datasource (-- Mixed --, -- Dashboard --)
+
+        Returns:
+            datasource (dict): Returns the datasource reference
+
+        """
+        uid: Any = datasource.get("uid") if isinstance(datasource, dict) else None
+
+        if not isinstance(uid, str) or len(uid) == 0:
+            logging.error(
+                f"The datasource {datasource} has no uid. Legacy datasource names are not supported, re-save the dashboard to migrate the reference."
+            )
+            raise ValueError
+        elif uid.startswith("$") or uid.startswith("--"):
+            logging.error(
+                f"The datasource uid {uid} is a template variable or a Grafana pseudo datasource and can not be resolved."
+            )
+            raise ValueError
+
+        return datasource
 
     def get_dashboard_home(self) -> dict:
         """The method includes a functionality to get the home dashboard.

@@ -34,6 +34,7 @@ In general, my focus on this project is to implement and deliver old and new fea
 - Create public dashboard
 - Update public dashboard
 - Delete public dashboard
+- Get the data of a dashboard panel (like the panel inspector)
 
 ### Folder
 - Get folder id by dashboard path
@@ -63,6 +64,7 @@ In general, my focus on this project is to implement and deliver old and new fea
 - Delete a datasource by name (deprecated, use uid)
 - Query a datasource by id (deprecated, use uid)
 - Query a datasource by uid
+- Execute raw queries of every datasource type (e.g. Prometheus, Loki, SQL)
 - Get the datasource health by uid
 - Get a datasource plugin resource by uid
 

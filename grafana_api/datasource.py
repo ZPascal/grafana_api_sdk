@@ -493,6 +493,53 @@ class Datasource:
             logging.error("There is no time, to or datasource_queries defined.")
             raise ValueError
 
+    def query_datasources(self, time: str, to: str, queries: list) -> dict:
+        """The method includes a functionality to execute raw queries against the datasource query endpoint.
+
+        In contrast to query_datasource_by_uid, the queries are sent as they are. This makes it possible to execute
+        the queries of every datasource type, e.g. the targets of a dashboard panel (Prometheus expr, Loki expr, SQL rawSql, ...).
+
+        Args:
+            time (str): Specify the name of the absolute in epoch timestamps in milliseconds or relative using Grafana time units. For example, now-1h
+            to (str): Specify the name of the absolute in epoch timestamps in milliseconds or relative using Grafana time units. For example, now
+            queries (list): Specify a list of query dictionaries. Every query must include a refId and a datasource with a uid e.g. {"refId": "A", "datasource": {"uid": "<uid>"}, "expr": "up"}
+
+        Required Permissions:
+            Action: datasources:query
+            Scope: [datasources:*, datasources:uid:*, datasources:uid:<uid>]
+
+        Raises:
+            ValueError: Missed specifying a necessary value
+            Exception: Unspecified error by executing the API call
+
+        Returns:
+            api_call (dict): Returns the results of the specified queries grouped by the refId
+
+        """
+        if len(time) != 0 and len(to) != 0 and queries != []:
+            for query in queries:
+                datasource: Any = query.get("datasource")
+                if not isinstance(datasource, dict) or not datasource.get("uid"):
+                    logging.error(
+                        f"There is no datasource uid defined for the query: {query}."
+                    )
+                    raise ValueError
+
+            api_call: dict = Api(self.grafana_api_model).call_the_api(
+                APIEndpoints.DATASOURCE_QUERY.value,
+                RequestsMethods.POST,
+                json.dumps({"from": time, "to": to, "queries": queries}),
+            )
+
+            if not api_call.get("results"):
+                logging.error(f"Check the error: {api_call}.")
+                raise Exception
+            else:
+                return api_call.get("results")
+        else:
+            logging.error("There is no time, to or queries defined.")
+            raise ValueError
+
     def get_datasource_health_by_uid(self, uid: str) -> dict:
         """The method includes a functionality to check the health of the datasource specified by the datasource uid.
 

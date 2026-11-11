@@ -1,3 +1,4 @@
+import json
 import warnings
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -446,6 +447,60 @@ class DatasourceTestCase(TestCase):
 
         with self.assertRaises(Exception):  # noqa: B017
             datasource.query_datasource_by_uid("1234", "1234", datasource_queries)
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_query_datasources(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        call_the_api_mock.return_value = {"results": {"A": {"frames": []}}}
+        queries: list = [
+            {"refId": "A", "datasource": {"uid": "prom"}, "expr": "up"}
+        ]
+
+        self.assertEqual(
+            {"A": {"frames": []}},
+            datasource.query_datasources("now-1h", "now", queries),
+        )
+        self.assertEqual(
+            {"from": "now-1h", "to": "now", "queries": queries},
+            json.loads(call_the_api_mock.call_args.args[2]),
+        )
+
+    def test_query_datasources_no_time(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        with self.assertRaises(ValueError):
+            datasource.query_datasources("", "now", [{"refId": "A"}])
+
+    def test_query_datasources_no_queries(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        with self.assertRaises(ValueError):
+            datasource.query_datasources("now-1h", "now", [])
+
+    def test_query_datasources_no_datasource_uid(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        with self.assertRaises(ValueError):
+            datasource.query_datasources(
+                "now-1h", "now", [{"refId": "A", "expr": "up"}]
+            )
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_query_datasources_no_query_result(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        call_the_api_mock.return_value = {"message": "error"}
+
+        with self.assertRaises(Exception):  # noqa: B017
+            datasource.query_datasources(
+                "now-1h", "now", [{"refId": "A", "datasource": {"uid": "prom"}}]
+            )
 
     @patch("grafana_api.api.Api.call_the_api")
     def test_get_datasource_health_by_uid(self, call_the_api_mock):

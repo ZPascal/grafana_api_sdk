@@ -908,3 +908,204 @@ class DashboardTestCase(TestCase):
 
         call_the_api_mock.return_value = {"status": 500}
         self.assertEqual(None, dashboard.delete_public_dashboard("test", "test"))
+
+
+class DashboardPanelDataTestCase(TestCase):
+    @staticmethod
+    def _dashboard(panels: list) -> dict:
+        return {
+            "dashboard": {
+                "uid": "dash",
+                "time": {"from": "now-24h", "to": "now"},
+                "panels": panels,
+            }
+        }
+
+    @staticmethod
+    def _sent_payload(call_the_api_mock) -> dict:
+        return json.loads(call_the_api_mock.call_args_list[1].args[2])
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_get_panel_data(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        panel: dict = {
+            "id": 2,
+            "datasource": {"type": "prometheus", "uid": "prom"},
+            "targets": [{"refId": "A", "expr": "up"}],
+        }
+        call_the_api_mock.side_effect = [
+            self._dashboard([panel]),
+            {"results": {"A": {"frames": []}}},
+        ]
+
+        self.assertEqual(
+            {"A": {"frames": []}}, dashboard.get_panel_data("dash", 2)
+        )
+        self.assertEqual(
+            {
+                "from": "now-24h",
+                "to": "now",
+                "queries": [
+                    {
+                        "refId": "A",
+                        "expr": "up",
+                        "datasource": {"type": "prometheus", "uid": "prom"},
+                    }
+                ],
+            },
+            self._sent_payload(call_the_api_mock),
+        )
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_get_panel_data_custom_time_range(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        panel: dict = {
+            "id": 2,
+            "datasource": {"uid": "prom"},
+            "targets": [{"refId": "A", "expr": "up"}],
+        }
+        call_the_api_mock.side_effect = [
+            self._dashboard([panel]),
+            {"results": {"A": {}}},
+        ]
+
+        dashboard.get_panel_data("dash", 2, time="now-1h", to="now-5m")
+
+        payload: dict = self._sent_payload(call_the_api_mock)
+        self.assertEqual(("now-1h", "now-5m"), (payload["from"], payload["to"]))
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_get_panel_data_default_time_range(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        panel: dict = {
+            "id": 2,
+            "datasource": {"uid": "prom"},
+            "targets": [{"refId": "A", "expr": "up"}],
+        }
+        dashboard_json: dict = self._dashboard([panel])
+        del dashboard_json["dashboard"]["time"]
+        call_the_api_mock.side_effect = [dashboard_json, {"results": {"A": {}}}]
+
+        dashboard.get_panel_data("dash", 2)
+
+        payload: dict = self._sent_payload(call_the_api_mock)
+        self.assertEqual(("now-6h", "now"), (payload["from"], payload["to"]))
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_get_panel_data_target_datasource_and_hidden_target(
+        self, call_the_api_mock
+    ):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        panel: dict = {
+            "id": 2,
+            "datasource": {"type": "datasource", "uid": "-- Mixed --"},
+            "targets": [
+                {"refId": "A", "datasource": {"uid": "loki"}, "expr": "{a=\"b\"}"},
+                {"refId": "B", "datasource": {"uid": "prom"}, "hide": True},
+            ],
+        }
+        call_the_api_mock.side_effect = [
+            self._dashboard([panel]),
+            {"results": {"A": {}}},
+        ]
+
+        dashboard.get_panel_data("dash", 2)
+
+        self.assertEqual(
+            [{"refId": "A", "datasource": {"uid": "loki"}, "expr": "{a=\"b\"}"}],
+            self._sent_payload(call_the_api_mock)["queries"],
+        )
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_get_panel_data_panel_inside_collapsed_row(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        row: dict = {
+            "id": 1,
+            "type": "row",
+            "collapsed": True,
+            "panels": [
+                {
+                    "id": 5,
+                    "datasource": {"uid": "prom"},
+                    "targets": [{"refId": "A", "expr": "up"}],
+                }
+            ],
+        }
+        call_the_api_mock.side_effect = [
+            self._dashboard([row]),
+            {"results": {"A": {}}},
+        ]
+
+        self.assertEqual({"A": {}}, dashboard.get_panel_data("dash", 5))
+
+    def test_get_panel_data_no_uid(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        with self.assertRaises(ValueError):
+            dashboard.get_panel_data("", 2)
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_get_panel_data_panel_not_found(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        call_the_api_mock.return_value = self._dashboard([{"id": 1, "targets": []}])
+
+        with self.assertRaises(ValueError):
+            dashboard.get_panel_data("dash", 2)
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_get_panel_data_no_visible_targets(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        panel: dict = {
+            "id": 2,
+            "datasource": {"uid": "prom"},
+            "targets": [{"refId": "A", "hide": True}],
+        }
+        call_the_api_mock.return_value = self._dashboard([panel])
+
+        with self.assertRaises(ValueError):
+            dashboard.get_panel_data("dash", 2)
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_get_panel_data_legacy_datasource_name(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        panel: dict = {
+            "id": 2,
+            "datasource": "Prometheus",
+            "targets": [{"refId": "A", "expr": "up"}],
+        }
+        call_the_api_mock.return_value = self._dashboard([panel])
+
+        with self.assertRaises(ValueError):
+            dashboard.get_panel_data("dash", 2)
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_get_panel_data_template_variable_datasource(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        dashboard: Dashboard = Dashboard(grafana_api_model=model)
+
+        panel: dict = {
+            "id": 2,
+            "datasource": {"uid": "${DS_PROMETHEUS}"},
+            "targets": [{"refId": "A", "expr": "up"}],
+        }
+        call_the_api_mock.return_value = self._dashboard([panel])
+
+        with self.assertRaises(ValueError):
+            dashboard.get_panel_data("dash", 2)
