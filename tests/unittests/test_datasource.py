@@ -1,3 +1,4 @@
+import json
 import warnings
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -5,6 +6,7 @@ from unittest.mock import MagicMock, patch
 from grafana_api.api import Api
 from grafana_api.model import (
     APIModel,
+    RequestsMethods,
     DatasourceQuery,
     DatasourceCache,
     DatasourcePermission,
@@ -446,6 +448,145 @@ class DatasourceTestCase(TestCase):
 
         with self.assertRaises(Exception):  # noqa: B017
             datasource.query_datasource_by_uid("1234", "1234", datasource_queries)
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_query_datasources(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        call_the_api_mock.return_value = {"results": {"A": {"frames": []}}}
+        queries: list = [
+            {"refId": "A", "datasource": {"uid": "prom"}, "expr": "up"}
+        ]
+
+        self.assertEqual(
+            {"A": {"frames": []}},
+            datasource.query_datasources("now-1h", "now", queries),
+        )
+        self.assertEqual(
+            {"from": "now-1h", "to": "now", "queries": queries},
+            json.loads(call_the_api_mock.call_args.args[2]),
+        )
+
+    def test_query_datasources_no_time(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        with self.assertRaises(ValueError):
+            datasource.query_datasources("", "now", [{"refId": "A"}])
+
+    def test_query_datasources_no_queries(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        with self.assertRaises(ValueError):
+            datasource.query_datasources("now-1h", "now", [])
+
+    def test_query_datasources_no_datasource_uid(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        with self.assertRaises(ValueError):
+            datasource.query_datasources(
+                "now-1h", "now", [{"refId": "A", "expr": "up"}]
+            )
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_query_datasources_no_query_result(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        call_the_api_mock.return_value = {"message": "error"}
+
+        with self.assertRaises(Exception):  # noqa: B017
+            datasource.query_datasources(
+                "now-1h", "now", [{"refId": "A", "datasource": {"uid": "prom"}}]
+            )
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_query_datasources_epoch_time_range(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        call_the_api_mock.return_value = {"results": {"A": {"frames": []}}}
+
+        datasource.query_datasources(
+            1700000000000,
+            1700000060000,
+            [{"refId": "A", "datasource": {"uid": "prom"}}],
+        )
+
+        payload: dict = json.loads(call_the_api_mock.call_args.args[2])
+        self.assertEqual(
+            ("1700000000000", "1700000060000"), (payload["from"], payload["to"])
+        )
+
+    def test_query_datasources_unresolved_datasource_uid(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        for uid in ["${DS_PROMETHEUS}", "$ds", "[[ds]]", "-- Mixed --", "-- Dashboard --"]:
+            with self.subTest(uid=uid), self.assertRaises(ValueError):
+                datasource.query_datasources(
+                    "now-1h", "now", [{"refId": "A", "datasource": {"uid": uid}}]
+                )
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_query_datasources_all_queries_failed(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        call_the_api_mock.return_value = {
+            "results": {"A": {"error": "parse error", "status": 400}}
+        }
+
+        with self.assertRaises(Exception):  # noqa: B017
+            datasource.query_datasources(
+                "now-1h", "now", [{"refId": "A", "datasource": {"uid": "prom"}}]
+            )
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_query_datasources_partial_failure(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        results: dict = {
+            "A": {"frames": []},
+            "B": {"error": "parse error", "status": 400},
+        }
+        call_the_api_mock.return_value = {"results": results}
+
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(
+                results,
+                datasource.query_datasources(
+                    "now-1h",
+                    "now",
+                    [
+                        {"refId": "A", "datasource": {"uid": "prom"}},
+                        {"refId": "B", "datasource": {"uid": "prom"}},
+                    ],
+                ),
+            )
+
+    @patch("grafana_api.api.Api.call_the_api")
+    def test_query_datasource_by_uid_all_queries_failed(self, call_the_api_mock):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        call_the_api_mock.return_value = {"results": {"A": {"error": "syntax error"}}}
+
+        with self.assertRaises(Exception):  # noqa: B017
+            datasource.query_datasource_by_uid(
+                "now-1h", "now", [DatasourceQuery("SELECT 1", datasource_uid="sql")]
+            )
+
+    def test_update_datasource_empty_datasource_uid(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: Datasource = Datasource(grafana_api_model=model)
+
+        with self.assertRaises(ValueError):
+            datasource.update_datasource({"name": "test"}, datasource_uid="")
 
     @patch("grafana_api.api.Api.call_the_api")
     def test_get_datasource_health_by_uid(self, call_the_api_mock):
@@ -1504,6 +1645,8 @@ class DatasourceQueryResourceCachingTestCase(TestCase):
         self.assertEqual(
             {"dataSourceID": 1}, datasource.enable_datasource_cache("test")
         )
+        self.assertEqual(RequestsMethods.POST, call_the_api_mock.call_args.args[1])
+        self.assertEqual("{}", call_the_api_mock.call_args.args[2])
 
     @patch("grafana_api.api.Api.call_the_api")
     def test_enable_datasource_cache_no_datasources(self, call_the_api_mock):
@@ -1541,6 +1684,8 @@ class DatasourceQueryResourceCachingTestCase(TestCase):
         self.assertEqual(
             {"dataSourceID": 1}, datasource.disable_datasource_cache("test")
         )
+        self.assertEqual(RequestsMethods.POST, call_the_api_mock.call_args.args[1])
+        self.assertEqual("{}", call_the_api_mock.call_args.args[2])
 
     @patch("grafana_api.api.Api.call_the_api")
     def test_disable_datasource_cache_no_datasources(self, call_the_api_mock):
@@ -1576,6 +1721,8 @@ class DatasourceQueryResourceCachingTestCase(TestCase):
         call_the_api_mock.return_value = {"dataSourceID": 1}
 
         self.assertEqual({"dataSourceID": 1}, datasource.clean_datasource_cache("test"))
+        self.assertEqual(RequestsMethods.POST, call_the_api_mock.call_args.args[1])
+        self.assertEqual("{}", call_the_api_mock.call_args.args[2])
 
     @patch("grafana_api.api.Api.call_the_api")
     def test_clean_datasource_cache_no_datasources(self, call_the_api_mock):
@@ -1659,9 +1806,18 @@ class DatasourceLabelBasedAccessControlTestCase(TestCase):
             DatasourceLabelBasedAccessControl(grafana_api_model=model)
         )
 
-        call_the_api_mock.return_value = [{"id": 1}]
+        call_the_api_mock.return_value = {
+            "rules": [{"teamUid": "team", "rules": ['{ service_name="api" }']}]
+        }
 
-        self.assertEqual([{"id": 1}], datasource.get_lbac_rules_for_datasource("test"))
+        self.assertEqual(
+            [{"teamUid": "team", "rules": ['{ service_name="api" }']}],
+            datasource.get_lbac_rules_for_datasource("test"),
+        )
+        self.assertEqual(
+            "/api/datasources/uid/test/lbac/teams",
+            call_the_api_mock.call_args.args[0],
+        )
 
     @patch("grafana_api.api.Api.call_the_api")
     def test_get_lbac_rules_for_datasource_no_uid(self, call_the_api_mock):
@@ -1682,7 +1838,7 @@ class DatasourceLabelBasedAccessControlTestCase(TestCase):
             DatasourceLabelBasedAccessControl(grafana_api_model=model)
         )
 
-        call_the_api_mock.return_value = None
+        call_the_api_mock.return_value = {"message": "Not found"}
 
         with self.assertRaises(Exception):  # noqa: B017
             datasource.get_lbac_rules_for_datasource("test")
@@ -1694,10 +1850,23 @@ class DatasourceLabelBasedAccessControlTestCase(TestCase):
             DatasourceLabelBasedAccessControl(grafana_api_model=model)
         )
 
-        call_the_api_mock.return_value = {"dataSourceID": 1}
+        rules: list = [{"teamUid": "team", "rules": ['{ service_name="api" }']}]
+        call_the_api_mock.return_value = {
+            "message": "Data source LBAC rules updated",
+            "rules": rules,
+        }
 
         self.assertEqual(
-            {"dataSourceID": 1}, datasource.update_lbac_rules_for_datasource("test")
+            {"message": "Data source LBAC rules updated", "rules": rules},
+            datasource.update_lbac_rules_for_datasource("test", rules),
+        )
+        self.assertEqual(
+            (
+                "/api/datasources/uid/test/lbac/teams",
+                RequestsMethods.PUT,
+                json.dumps({"rules": rules}),
+            ),
+            call_the_api_mock.call_args.args,
         )
 
     @patch("grafana_api.api.Api.call_the_api")
@@ -1710,7 +1879,16 @@ class DatasourceLabelBasedAccessControlTestCase(TestCase):
         call_the_api_mock.return_value = None
 
         with self.assertRaises(ValueError):
-            datasource.update_lbac_rules_for_datasource("")
+            datasource.update_lbac_rules_for_datasource("", [])
+
+    def test_update_lbac_rules_for_datasource_no_rules(self):
+        model: APIModel = APIModel(host=MagicMock(), token=MagicMock())
+        datasource: DatasourceLabelBasedAccessControl = (
+            DatasourceLabelBasedAccessControl(grafana_api_model=model)
+        )
+
+        with self.assertRaises(ValueError):
+            datasource.update_lbac_rules_for_datasource("test", None)
 
     @patch("grafana_api.api.Api.call_the_api")
     def test_update_lbac_rules_for_datasource_no_update_possible(
@@ -1721,7 +1899,7 @@ class DatasourceLabelBasedAccessControlTestCase(TestCase):
             DatasourceLabelBasedAccessControl(grafana_api_model=model)
         )
 
-        call_the_api_mock.return_value = {}
+        call_the_api_mock.return_value = {"message": "Permission denied"}
 
         with self.assertRaises(Exception):  # noqa: B017
-            datasource.update_lbac_rules_for_datasource("test")
+            datasource.update_lbac_rules_for_datasource("test", [])

@@ -130,3 +130,34 @@ class DashboardTest(TestCase):
         self.dashboard.delete_public_dashboard("tests", public_dashboard_uid)
 
         self.assertEqual(public_dashboards, self.dashboard.get_public_dashboards())
+
+    def test_i_get_panel_data(self):
+        dashboard_json: dict = {
+            "uid": "panel-data-test",
+            "title": "Panel data test",
+            "time": {"from": "now-5m", "to": "now"},
+            "panels": [
+                {
+                    "id": 1,
+                    "type": "timeseries",
+                    "datasource": {"type": "testdata", "uid": "5yBH2Yxnk"},
+                    "targets": [{"refId": "A", "scenarioId": "random_walk"}],
+                }
+            ],
+        }
+        self.dashboard.create_or_update_dashboard(
+            message="Create the panel data test dashboard",
+            dashboard_json=dashboard_json,
+            dashboard_path="General",
+            overwrite=True,
+        )
+
+        try:
+            results: dict = self.dashboard.get_panel_data("panel-data-test", 1)
+
+            self.assertIn("A", results)
+            self.assertNotEqual([], results["A"].get("frames"))
+        finally:
+            self.dashboard.delete_dashboard_by_name_and_path(
+                dashboard_path="General", dashboard_name="Panel data test"
+            )
