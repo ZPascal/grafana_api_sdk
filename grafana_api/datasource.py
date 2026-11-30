@@ -1,6 +1,7 @@
 import json
 import logging
-from typing import Any, Optional
+import re
+from typing import Any, Optional, Union
 
 import httpx
 
@@ -13,6 +14,11 @@ from .model import (
 )
 from .api import Api
 from .deprecation import _deprecated
+
+# Matches a Grafana template variable reference: $name, ${name}, ${name:format} or [[name]]
+TEMPLATE_VARIABLE_PATTERN: re.Pattern = re.compile(
+    r"^(?:\$\{(?P<braced>\w+)(?::\w+)?\}|\$(?P<plain>\w+)|\[\[(?P<legacy>\w+)(?::\w+)?\]\])$"
+)
 
 _PERMISSION_UPDATE_METHODS: str = (
     "DatasourcePermissions.update_datasource_user_access_by_uid, "
@@ -256,8 +262,8 @@ class Datasource:
             None
 
         """
-        if data_source != {} and (datasource_id != 0 or datasource_uid is not None):
-            if datasource_uid is not None:
+        if data_source != {} and (datasource_id != 0 or datasource_uid):
+            if datasource_uid:
                 endpoint = f"{APIEndpoints.DATASOURCES.value}/uid/{datasource_uid}"
             else:
                 endpoint = f"{APIEndpoints.DATASOURCES.value}/{datasource_id}"
@@ -273,7 +279,7 @@ class Datasource:
             else:
                 logging.info("You successfully updated a datasource.")
         else:
-            logging.error("There is no datasource_id, dashboard_uid or data_source defined.")
+            logging.error("There is no datasource_id, datasource_uid or data_source defined.")
             raise ValueError
 
     @_deprecated("use Datasource.delete_datasource_by_uid instead", removed=True)
@@ -463,7 +469,8 @@ class Datasource:
 
             for datasource_query in datasource_queries:
                 if len(datasource_query.datasource_uid) != 0:
-                    datasource_query_json_dict: dict = {
+                    datasource_queries_json_list.append(
+                        {
                             "refId": datasource_query.ref_id,
                             "intervalMs": datasource_query.interval_ms,
                             "maxDataPoints": datasource_query.max_data_points,
@@ -471,59 +478,48 @@ class Datasource:
                             "rawSql": datasource_query.raw_sql,
                             "format": datasource_query.output_format,
                         }
-                    datasource_queries_json_list.append(datasource_query_json_dict)
+                    )
                 else:
                     logging.error("There is no datasource_uid defined.")
                     raise ValueError
 
-            api_call: dict = Api(self.grafana_api_model).call_the_api(
-                APIEndpoints.DATASOURCE_QUERY.value,
-                RequestsMethods.POST,
-                json.dumps(
-                    {"from": time, "to": to, "queries": datasource_queries_json_list}
-                ),
-            )
-
-            if not api_call.get("results"):
-                logging.error(f"Check the error: {api_call}.")
-                raise Exception
-            else:
-                return api_call.get("results")
+            return self.query_datasources(time, to, datasource_queries_json_list)
         else:
             logging.error("There is no time, to or datasource_queries defined.")
             raise ValueError
 
-    def query_datasources(self, time: str, to: str, queries: list) -> dict:
+    def query_datasources(
+        self, time: Union[str, int], to: Union[str, int], queries: list
+    ) -> dict:
         """The method includes a functionality to execute raw queries against the datasource query endpoint.
 
         In contrast to query_datasource_by_uid, the queries are sent as they are. This makes it possible to execute
         the queries of every datasource type, e.g. the targets of a dashboard panel (Prometheus expr, Loki expr, SQL rawSql, ...).
+        Queries that fail inside Grafana are reported per refId. If all queries failed, an exception is raised. If only some failed, a warning is logged and the results, including the errors, are returned.
 
         Args:
-            time (str): Specify the name of the absolute in epoch timestamps in milliseconds or relative using Grafana time units. For example, now-1h
-            to (str): Specify the name of the absolute in epoch timestamps in milliseconds or relative using Grafana time units. For example, now
-            queries (list): Specify a list of query dictionaries. Every query must include a refId and a datasource with a uid e.g. {"refId": "A", "datasource": {"uid": "<uid>"}, "expr": "up"}
+            time (Union[str, int]): Specify the start of the time range as epoch timestamp in milliseconds or relative using Grafana time units e.g. now-1h
+            to (Union[str, int]): Specify the end of the time range as epoch timestamp in milliseconds or relative using Grafana time units e.g. now
+            queries (list): Specify a list of query dictionaries. Every query needs a refId and a datasource with a concrete uid e.g. {"refId": "A", "datasource": {"uid": "<uid>"}, "expr": "up"}. Template variables and the pseudo datasources -- Mixed -- and -- Dashboard -- are not supported
 
         Required Permissions:
             Action: datasources:query
             Scope: [datasources:*, datasources:uid:*, datasources:uid:<uid>]
 
         Raises:
-            ValueError: Missed specifying a necessary value
-            Exception: Unspecified error by executing the API call
+            ValueError: Missed specifying a necessary value or the datasource uid of a query is not resolvable
+            Exception: Unspecified error by executing the API call or all queries failed
 
         Returns:
             api_call (dict): Returns the results of the specified queries grouped by the refId
 
         """
-        if len(time) != 0 and len(to) != 0 and queries != []:
+        time = str(time) if time is not None else ""
+        to = str(to) if to is not None else ""
+
+        if len(time) != 0 and len(to) != 0 and queries:
             for query in queries:
-                datasource: Any = query.get("datasource")
-                if not isinstance(datasource, dict) or not datasource.get("uid"):
-                    logging.error(
-                        f"There is no datasource uid defined for the query: {query}."
-                    )
-                    raise ValueError
+                self._validate_query_datasource(query)
 
             api_call: dict = Api(self.grafana_api_model).call_the_api(
                 APIEndpoints.DATASOURCE_QUERY.value,
@@ -531,13 +527,51 @@ class Datasource:
                 json.dumps({"from": time, "to": to, "queries": queries}),
             )
 
-            if not api_call.get("results"):
+            results: Any = api_call.get("results") if isinstance(api_call, dict) else None
+            if not results:
                 logging.error(f"Check the error: {api_call}.")
                 raise Exception
-            else:
-                return api_call.get("results")
+
+            errors: dict = {
+                ref_id: result.get("error")
+                for ref_id, result in results.items()
+                if isinstance(result, dict) and result.get("error")
+            }
+            if len(errors) == len(results):
+                logging.error(f"All queries failed: {errors}.")
+                raise Exception
+            elif len(errors) != 0:
+                logging.warning(f"Some queries failed: {errors}.")
+
+            return results
         else:
             logging.error("There is no time, to or queries defined.")
+            raise ValueError
+
+    @staticmethod
+    def _validate_query_datasource(query: dict):
+        """The method includes a functionality to validate that a query references a concrete datasource uid.
+
+        Args:
+            query (dict): Specify the query
+
+        Raises:
+            ValueError: The datasource uid is missing, a template variable or a Grafana pseudo datasource
+
+        Returns:
+            None
+
+        """
+        datasource: Any = query.get("datasource")
+        uid: Any = datasource.get("uid") if isinstance(datasource, dict) else None
+
+        if not isinstance(uid, str) or len(uid) == 0:
+            logging.error(f"There is no datasource uid defined for the query: {query}.")
+            raise ValueError
+        elif TEMPLATE_VARIABLE_PATTERN.match(uid) or uid.startswith("--"):
+            logging.error(
+                f"The datasource uid {uid} is a template variable or a Grafana pseudo datasource and can not be queried."
+            )
             raise ValueError
 
     def get_datasource_health_by_uid(self, uid: str) -> dict:
@@ -1168,6 +1202,7 @@ class DatasourceQueryResourceCaching:
             api_call: dict = Api(self.grafana_api_model).call_the_api(
                 f"{APIEndpoints.DATASOURCES.value}/{uid}/cache/enable",
                 RequestsMethods.POST,
+                json.dumps({}),
             )
 
             if api_call == {} or api_call.get("dataSourceID") is None:
@@ -1201,6 +1236,7 @@ class DatasourceQueryResourceCaching:
             api_call: dict = Api(self.grafana_api_model).call_the_api(
                 f"{APIEndpoints.DATASOURCES.value}/{uid}/cache/disable",
                 RequestsMethods.POST,
+                json.dumps({}),
             )
 
             if api_call == {} or api_call.get("dataSourceID") is None:
@@ -1234,6 +1270,7 @@ class DatasourceQueryResourceCaching:
             api_call: dict = Api(self.grafana_api_model).call_the_api(
                 f"{APIEndpoints.DATASOURCES.value}/{uid}/cache/clean",
                 RequestsMethods.POST,
+                json.dumps({}),
             )
 
             if api_call == {} or api_call.get("dataSourceID") is None:
@@ -1332,28 +1369,31 @@ class DatasourceLabelBasedAccessControl:
             Exception: Unspecified error by executing the API call
 
         Returns:
-            api_call (list): Returns all LBAC rules
+            api_call (list): Returns all LBAC rules e.g. [{"teamUid": "<team uid>", "rules": ['{ service_name="api" }']}]
 
         """
         if len(uid) != 0:
-            api_call: list = Api(self.grafana_api_model).call_the_api(
-                f"{APIEndpoints.DATASOURCES.value}/{uid}/lbac/teams",
+            api_call: dict = Api(self.grafana_api_model).call_the_api(
+                f"{APIEndpoints.DATASOURCES.value}/uid/{uid}/lbac/teams",
             )
 
-            if api_call is None:
+            if not isinstance(api_call, dict) or api_call.get("rules") is None:
                 logging.error(f"Check the error: {api_call}.")
                 raise Exception
             else:
-                return api_call
+                return api_call.get("rules")
         else:
             logging.error("There is no uid defined.")
             raise ValueError
 
-    def update_lbac_rules_for_datasource(self, uid: str) -> dict:
-        """The method includes a functionality to enable the datasource cache specified by the datasource uid.
+    def update_lbac_rules_for_datasource(self, uid: str, rules: list) -> dict:
+        """The method includes a functionality to update the datasource label based access control rules for teams specified by the datasource uid.
+
+        HINT: The rules of all teams must be specified. The rules of a team that is not part of the list will be removed.
 
         Args:
             uid (str): Specify the uid of the datasource
+            rules (list): Specify the LBAC rules of all teams e.g. [{"teamUid": "<team uid>", "rules": ['{ service_name="api" }']}]
 
         Required Permissions:
             Action: datasources:write, datasources.permissions:write
@@ -1364,20 +1404,21 @@ class DatasourceLabelBasedAccessControl:
             Exception: Unspecified error by executing the API call
 
         Returns:
-            api_call (dict): Returns a datasource
+            api_call (dict): Returns the update result including the updated rules
 
         """
-        if len(uid) != 0:
+        if len(uid) != 0 and rules is not None:
             api_call: dict = Api(self.grafana_api_model).call_the_api(
-                f"{APIEndpoints.DATASOURCES.value}/{uid}/lbac/teams",
-                RequestsMethods.POST,
+                f"{APIEndpoints.DATASOURCES.value}/uid/{uid}/lbac/teams",
+                RequestsMethods.PUT,
+                json.dumps({"rules": rules}),
             )
 
-            if api_call == {} or api_call.get("dataSourceID") is None:
+            if not isinstance(api_call, dict) or api_call.get("rules") is None:
                 logging.error(f"Check the error: {api_call}.")
                 raise Exception
             else:
                 return api_call
         else:
-            logging.error("There is no uid defined.")
+            logging.error("There is no uid or rules defined.")
             raise ValueError
