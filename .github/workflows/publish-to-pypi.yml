@@ -34,12 +34,7 @@ jobs:
         run: uv sync --extra dev --extra docs
 
       - name: Build a binary wheel and a source tarball
-        run: >-
-          python -m
-          build
-          --sdist
-          --wheel
-          --outdir dist/
+        run: uv build --sdist --wheel --out-dir dist/
 
       - name: Setup the GitHub user
         run: |
